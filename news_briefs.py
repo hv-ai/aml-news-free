@@ -13,7 +13,7 @@ from news_backend import ROOT, fetch_html, snapshot
 from article_reader import article_text
 import regulator_documents
 
-DEFAULT_MODEL = 'gemini-2.5-flash-lite'
+DEFAULT_MODEL = 'gemini-3.5-flash-lite'
 VERSION = 1
 LOCK = threading.Lock()
 CALL_TIMES = []

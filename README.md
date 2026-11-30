@@ -12,7 +12,7 @@ In **Manage app → Settings → Secrets**, set:
 
 ```toml
 GEMINI_API_KEY = "replace privately with your key"
-GEMINI_MODEL = "gemini-2.5-flash-lite"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 ```
 
 Use a Google AI Studio project on the free tier without billing enabled if zero spend is required. The application cannot determine the project's billing status. Google sets model availability and free quotas. The app makes no automatic paid-provider fallback or retry, caches successful briefs, and limits uncached calls per process to 4/minute and 50/day. Process limits reset when hosting restarts. Public source text is sent to Google; do not use this prototype for confidential documents.
