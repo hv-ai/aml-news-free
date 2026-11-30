@@ -263,5 +263,6 @@
     "archive_listings": 200,
     "displayed_stories": 193,
     "reason": "Exact normalized titles after known agency lead-ins; uncertain variants kept separate."
-  }
+  },
+  "validation_followup": "53 Python tests and JS DOM suite passed. Reproduced split-year PDF false rejection; constrained output citation IDs and added section-specific rejection reasons. Exact rejected live response was not available; live generation requires a retry with the configured server-side key."
 }

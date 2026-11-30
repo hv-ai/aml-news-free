@@ -8,6 +8,7 @@ import re
 import threading
 import uuid
 import time
+import copy
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from news_errors import SetupError
@@ -16,7 +17,7 @@ from article_reader import article_text
 import regulator_documents
 
 DEFAULT_MODEL = 'gemini-3.5-flash-lite'
-VERSION = 2
+VERSION = 3
 CALL_TIMES = []
 DAILY_CALLS, PER_MINUTE, MAX_PARALLEL = 50, 4, 2
 BUDGET = threading.Lock()                          # protects CALL_TIMES only
@@ -62,6 +63,14 @@ Do not repeat announcement facts. Omit if no PDF evidence or no useful additiona
 
 Every paragraph must cite supporting evidence IDs from the catalog, covering all its factual details.
 Use exact IDs only. No invented quotations, links or IDs. No markdown, hidden reasoning or HTML.
+VALIDATION CONTRACT: Every numeral in EACH paragraph must occur in that paragraph's cited
+passages, including Why it matters. Do not calculate dollar/percentage changes or add counts.
+Do not convert spelled-out amounts or number words into digits. Use qualitative implications
+when a numerical comparison is not explicitly supplied. Cite every paragraph that supplies its
+figures. Article metadata alone is not a citation. Each paragraph must have 30-2500 characters;
+use at most 3 paragraphs per section and at most 8 distinct evidence IDs per paragraph.
+An executive summary and What happened paragraph each need at least one NEWS:P reference.
+PDF findings may cite only NEWS:D references. Omit PDF findings if no PDF passages were supplied.
 If evidence cannot support a useful brief, return status insufficient and empty sections, explaining
 why in summary. Never substitute a listing excerpt for an executive brief.
 Credit means lending, underwriting, delinquencies and credit quality; do not force AML onto it.
@@ -81,12 +90,29 @@ def write_json(path, value):
     temp=path.with_name(uuid.uuid4().hex+'.tmp')
     temp.write_text(json.dumps(value,ensure_ascii=False));temp.replace(path)
 
+def schema_for(payload):
+    """Constrain generated references to the evidence actually sent to this request."""
+    schema=copy.deepcopy(SCHEMA)
+    ids=[e['id'] for e in payload.get('evidence',[]) if isinstance(e.get('id'),str)]
+    pdf_ids=[id for id in ids if id.startswith('NEWS:D')]
+    for key in ('executive_summary','claims','implications','document_insights'):
+        row=copy.deepcopy(ROW)
+        if key=='executive_summary':schema['properties'][key]=row
+        else:schema['properties'][key]['items']=row
+        refs=row['properties']['evidence'];refs.update(minItems=1,maxItems=8)
+        allowed=pdf_ids if key=='document_insights' else ids
+        if allowed:refs['items']['enum']=allowed
+        if key!='executive_summary':
+            schema['properties'][key]['maxItems']=3 if key!='document_insights' or pdf_ids else 0
+            schema['properties'][key]['minItems']=0 if key=='document_insights' else 1
+    return schema
+
 def gemini_generate(payload, api_key, model):
     if not api_key: raise SetupError('AI briefing is not configured yet. The app owner needs to add the Gemini key in Streamlit Secrets.')
     if not re.fullmatch(r'gemini-[a-zA-Z0-9.-]{1,100}',model):raise SetupError('The configured Gemini model name is invalid.')
     body={'systemInstruction':{'parts':[{'text':SYSTEM}]},
           'contents':[{'role':'user','parts':[{'text':json.dumps(payload,ensure_ascii=False)}]}],
-          'generationConfig':{'temperature':0,'maxOutputTokens':6000,'responseMimeType':'application/json','responseSchema':SCHEMA}}
+          'generationConfig':{'temperature':0,'maxOutputTokens':6000,'responseMimeType':'application/json','responseSchema':schema_for(payload)}}
     req=request.Request('https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent',
         data=json.dumps(body).encode(),headers={'Content-Type':'application/json','x-goog-api-key':api_key},method='POST')
     try:
@@ -110,35 +136,53 @@ def gemini_generate(payload, api_key, model):
 
 _NUMBER=re.compile(r'(?<![\w.,])[-+−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?![\w]|\.\d)')
 
-def numbers_in(text):
+_SPLIT_DATE_YEAR=re.compile(r'(?P<prefix>\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},\s+)(?P<head>20\d)\s+(?P<tail>\d)\b',re.I)
+
+def numbers_in(text,pdf_date_spacing=False):
     """Compare complete signed decimal values, including leading-dot and exponent forms.
 
     This is a numeral check, not validation of units, dates, scale words or interpretation.
     """
+    if pdf_date_spacing:
+        # pypdf can split a four-digit year across positioned glyph runs. Repair
+        # only a complete, valid English calendar date; never join arbitrary digits.
+        def join_date(match):
+            joined=match['prefix']+match['head']+match['tail']
+            try:datetime.strptime(joined,'%B %d, %Y')
+            except ValueError:return match[0]
+            return joined
+        text=_SPLIT_DATE_YEAR.sub(join_date,text or '')
     values=set()
     for token in _NUMBER.findall(text or ''):
         try:values.add(str(Decimal(token.replace(',','').replace('−','-')).normalize()))
         except InvalidOperation:raise ValueError('Unsupported numeric value') from None
     return values
 
+class BriefValidationError(ValueError):
+    """A safe, specific failure explanation with no generated prose or credentials."""
+
+SECTION_LABELS={'executive_summary':'In brief','claims':'What happened','implications':'Why it matters','document_insights':'PDF findings'}
+
 def validate(raw, evidence):
     if not isinstance(raw,dict) or raw.get('status') not in ('supported','insufficient'):raise ValueError('Invalid status')
     if raw['status']!='supported':raise SetupError('The source did not support a useful executive brief. Open the original announcement for details.')
     known={e['chunk_id']:e for e in evidence}
     def row(value, kind):
-        if not isinstance(value,dict) or not isinstance(value.get('text'),str) or not 30<=len(value['text'])<=2500:raise ValueError('Invalid paragraph')
+        if not isinstance(value,dict) or not isinstance(value.get('text'),str) or not 30<=len(value['text'])<=2500:raise BriefValidationError(SECTION_LABELS[kind]+': paragraph length or format did not match the expected structure.')
         refs=value.get('evidence')
-        if not isinstance(refs,list) or not 1<=len(refs)<=8 or any(not isinstance(r,str) or r not in known for r in refs):raise ValueError('Unknown citation')
-        if kind in ('executive_summary','claims') and not any(r.startswith('NEWS:P') for r in refs):raise ValueError('Facts require announcement evidence')
-        if kind=='document_insights' and any(not r.startswith('NEWS:D') for r in refs):raise ValueError('PDF findings require PDF evidence')
+        if not isinstance(refs,list) or not 1<=len(refs)<=8 or any(not isinstance(r,str) or r not in known for r in refs):raise BriefValidationError(SECTION_LABELS[kind]+': a supporting citation was missing, invalid or not among the passages read.')
+        if kind in ('executive_summary','claims') and not any(r.startswith('NEWS:P') for r in refs):raise BriefValidationError(SECTION_LABELS[kind]+': factual text did not cite the announcement.')
+        if kind=='document_insights' and any(not r.startswith('NEWS:D') for r in refs):raise BriefValidationError('PDF findings: a finding cited the announcement instead of a linked PDF.')
         # Reject introduced figures in every section, including "Why it matters". Numbers are compared as
         # whole values, so an invented "7" cannot hide inside a cited "73,400".
-        if not numbers_in(value['text'])<=numbers_in(' '.join(known[r]['text'] for r in refs)):raise ValueError('Unsupported figure')
+        supported=set().union(*(numbers_in(known[r]['text'],pdf_date_spacing=r.startswith('NEWS:D')) for r in refs))
+        if not numbers_in(value['text'])<=supported:
+            raise BriefValidationError(SECTION_LABELS[kind]+': a number was absent from its cited passages. Calculated changes and uncited dates are not accepted.')
         return {'text':value['text'].strip(),'evidence':[{'id':r,'quote':known[r]['text']} for r in dict.fromkeys(refs)]}
     checked={'status':'supported','executive_summary':row(raw.get('executive_summary'),'executive_summary')}
     for key in ('claims','implications','document_insights'):
         rows=raw.get(key)
-        if not isinstance(rows,list) or len(rows)>3 or (key in ('claims','implications') and not rows):raise ValueError('Missing substantive section')
+        if not isinstance(rows,list) or len(rows)>3 or (key in ('claims','implications') and not rows):raise BriefValidationError(SECTION_LABELS[key]+': the required section was missing or had too many paragraphs.')
         checked[key]=[row(v,key) for v in rows]
     limits=raw.get('limitations',[])
     if not isinstance(limits,list) or len(limits)>6 or any(not isinstance(x,str) or len(x)>1000 for x in limits):raise ValueError('Invalid limits')
@@ -211,7 +255,10 @@ def brief(item_id,category,api_key,model=DEFAULT_MODEL,root=ROOT,fetch=fetch_htm
             raw=generate(payload,api_key,model)
         finally:GENERATING.release()
         try:checked=validate(raw,evidence)
-        except (ValueError,TypeError,KeyError):raise SetupError('The generated brief failed its source checks. No unverified analysis was displayed. You can retry or read the original.') from None
+        except BriefValidationError as exc:
+            raise SetupError('The generated brief was withheld. '+str(exc)+' No rejected analysis was displayed. You can retry or read the original.') from None
+        except (ValueError,TypeError,KeyError):
+            raise SetupError('The generated brief had an invalid response structure and was withheld. You can retry or read the original.') from None
         result={**checked,'item':item,'category':category,'model':model,'evidence':evidence,'documents':documents,
                 'document_links_found':link_count,'generated_at':datetime.now(timezone.utc).isoformat(),'cached':False,
                 'coverage':'Announcement: up to 30 substantive paragraphs. Linked official PDFs: at most two, 6 MB each, first 50 pages / 160,000 characters; up to six selected passages per PDF. Scanned pages need OCR. This is not a complete document review.',

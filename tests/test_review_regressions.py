@@ -108,4 +108,26 @@ class ConcurrentReview(unittest.TestCase):
             result=b.brief('a','aml','key',root=Path(folder),generate=lambda *_:raw())
             self.assertEqual(result['status'],'supported')
 
+class RejectionDiagnosticsReview(unittest.TestCase):
+    def test_pdf_split_date_year_accepted_without_joining_arbitrary_numbers(self):
+        ev=[{**EVIDENCE[0],'text':'The annual adjustment is based on CPI-W as of June 1, 202 6.','chunk_id':'NEWS:D1:P1:C1'}]
+        value=raw();value['document_insights']=[{'text':'The linked document bases the adjustment on the CPI-W as of June 1, 2026.','evidence':['NEWS:D1:P1:C1']}]
+        b.validate(value,EVIDENCE+ev)
+        self.assertNotIn('76',b.numbers_in('The counts are 7 6.',pdf_date_spacing=True))
+        self.assertNotIn('2026',b.numbers_in('The counts are 202 6.',pdf_date_spacing=True))
+    def test_schema_restricts_real_ids_and_keeps_pdf_and_fact_refs_separate(self):
+        schema=b.schema_for({'evidence':[{'id':'NEWS:P1'},{'id':'NEWS:D1:P1:C1'}]})
+        self.assertIn('NEWS:P1',schema['properties']['executive_summary']['properties']['evidence']['items']['enum'])
+        self.assertEqual(schema['properties']['document_insights']['items']['properties']['evidence']['items']['enum'],['NEWS:D1:P1:C1'])
+        self.assertNotIn('enum',b.ROW['properties']['evidence']['items'])
+        self.assertEqual(b.schema_for({'evidence':[{'id':'NEWS:P1'}]})['properties']['document_insights']['maxItems'],0)
+    def test_rejection_names_section_without_generated_text_or_key(self):
+        bad=raw();bad['implications'][0]['text']+=' The impact is 999 percent.'
+        with tempfile.TemporaryDirectory() as folder,patch.object(b,'snapshot',return_value={'items':[item()]}),patch.object(b,'prepare',return_value=(EVIDENCE,[],0)),patch.object(b,'CALL_TIMES',[]):
+            with self.assertRaises(SetupError) as caught:b.brief('a','aml','private-key',root=Path(folder),generate=lambda *_:bad)
+            message=str(caught.exception)
+            self.assertIn('Why it matters',message);self.assertIn('number was absent',message)
+            self.assertNotIn('999',message);self.assertNotIn('private-key',message)
+            self.assertFalse((Path(folder)/'.runtime/briefs').exists())
+
 if __name__=='__main__':unittest.main()
