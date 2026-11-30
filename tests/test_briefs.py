@@ -1,0 +1,61 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import news_briefs as b
+from article_reader import article_text
+from news_errors import SetupError
+TEXT='The agency issued a proposed rule in November 2026 affecting only covered credit unions. Comments are due in December 2026. This proposal does not establish a final requirement.'
+EVIDENCE=[{'chunk_id':'NEWS:P1','text':TEXT,'url':'https://ncua.gov/news/press-releases/2026/test','title':'Proposed rule','locator':'Announcement paragraph 1'}, {'chunk_id':'NEWS:D1:P2:C1','text':'The report covers 14 institutions during 2025 and excludes commercial banks.','url':'https://ncua.gov/report.pdf','title':'Report','locator':'PDF page 2','pdf_page':2}]
+def raw():
+    return {'status':'supported','summary':'Proposed rule','executive_summary':{'text':'The agency issued a proposed rule affecting only covered credit unions. It is not a final requirement.','evidence':['NEWS:P1']}, 'claims':[{'text':'Comments on the proposed rule are due in December 2026. The announcement limits the proposal to covered credit unions.','evidence':['NEWS:P1']}], 'implications':[{'text':'If finalized, the proposal could affect covered credit unions; applicability to banks is not established by this announcement.','evidence':['NEWS:P1']}], 'document_insights':[{'text':'The report covers 14 institutions during 2025 and excludes commercial banks.','evidence':['NEWS:D1:P2:C1']}], 'limitations':[]}
+class BriefTests(unittest.TestCase):
+    def test_original_body_preserves_scope_excludes_navigation(self):
+        html='<nav>Ignore navigation</nav><article><div class="field--name-body"><p>'+TEXT+'</p></div></article><footer>Not evidence</footer>'
+        self.assertEqual(article_text(html,'FinCEN'),TEXT)
+    def test_short_source_refused(self):
+        with self.assertRaises(SetupError):article_text('<main>Title only</main>','OFAC')
+    def test_quotes_inserted_from_source(self):
+        value=raw();value['claims'][0]['quote']='Invented quote'
+        self.assertEqual(b.validate(value,EVIDENCE)['claims'][0]['evidence'][0]['quote'],TEXT)
+    def test_unknown_citation_rejected(self):
+        value=raw();value['implications'][0]['evidence']=['NEWS:invented']
+        with self.assertRaises(ValueError):b.validate(value,EVIDENCE)
+    def test_pdf_findings_require_pdf_citations(self):
+        value=raw();value['document_insights'][0]['evidence']=['NEWS:P1']
+        with self.assertRaises(ValueError):b.validate(value,EVIDENCE)
+    def test_summary_needs_announcement_citation(self):
+        value=raw();value['executive_summary']['evidence']=['NEWS:D1:P2:C1']
+        with self.assertRaises(ValueError):b.validate(value,EVIDENCE)
+    def test_invented_figure_refused(self):
+        value=raw();value['claims'][0]['text']+=' It covers 999 institutions.'
+        with self.assertRaises(ValueError):b.validate(value,EVIDENCE)
+    def test_missing_analysis_refused(self):
+        value=raw();value['implications']=[]
+        with self.assertRaises(ValueError):b.validate(value,EVIDENCE)
+    def test_no_source_fetch_without_key(self):
+        with patch.object(b,'snapshot',return_value={'items':[{'id':'abc','categories':['aml']}]}),patch.object(b,'prepare') as prepare:
+            with self.assertRaises(SetupError):b.brief('abc','aml','')
+            prepare.assert_not_called()
+    def test_cache_and_category_separation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);item={'id':'abc','categories':['aml','fraud','credit'],'title':'Proposed rule'};calls=[]
+            def generate(payload,key,model):calls.append(payload);return raw()
+            with patch.object(b,'snapshot',return_value={'items':[item]}),patch.object(b,'prepare',return_value=(EVIDENCE,[],0)),patch.object(b,'CALL_TIMES',[]):
+                first=b.brief('abc','aml','test-key',root=root,generate=generate)
+                second=b.brief('abc','aml','test-key',root=root,generate=generate)
+                third=b.brief('abc','credit','test-key',root=root,generate=generate)
+                self.assertFalse(first['cached']);self.assertTrue(second['cached']);self.assertEqual(len(calls),2);self.assertEqual(third['category'],'credit');self.assertEqual(calls[1]['selected_risk'],'Credit')
+                self.assertNotIn('test-key',''.join(p.read_text() for p in (root/'.runtime/briefs').glob('*.json')))
+    def test_pdf_host_spoof_refused(self):
+        import regulator_documents as d
+        with self.assertRaises(SetupError):d.official_document('https://ncua.gov.evil.test/report.pdf','NCUA')
+    def test_failed_validation_not_cached(self):
+        with tempfile.TemporaryDirectory() as folder,patch.object(b,'snapshot',return_value={'items':[{'id':'abc','categories':['aml']}]}),patch.object(b,'prepare',return_value=(EVIDENCE,[],0)),patch.object(b,'CALL_TIMES',[]):
+            value=raw();value['claims'][0]['evidence']=['FAKE']
+            with self.assertRaises(SetupError):b.brief('abc','aml','key',root=Path(folder),generate=lambda *_:value)
+            self.assertFalse((Path(folder)/'.runtime/briefs').exists())
+if __name__=='__main__':unittest.main()

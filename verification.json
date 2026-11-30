@@ -251,6 +251,12 @@
       "matches": 0
     }
   ],
-  "verification": "13 backend tests passed; startup, history and topic selection tested with Streamlit AppTest; browser visual review unavailable. No LLM service is imported or called.",
-  "ui": "Original project HTML/CSS restored in a custom Streamlit component. Frontend DOM regression checks passed; custom component mounts in AppTest. Visual browser inspection unavailable."
+  "verification": "25 backend tests and frontend DOM checks passed after restoring executive brief generation. Provider output awaits a valid server-side Gemini key. Browser visual review unavailable.",
+  "ui": "Original briefing sections restored, with loading, evidence, PDF page links, document coverage, download and error states.",
+  "live_reader_checks": {
+    "NCUA": "Service disruption announcement: 5 substantive paragraphs",
+    "FinCEN": "Scam-centers Exchange announcement: 4 paragraphs; linked 16-page alert and 14-page analysis read",
+    "OFAC": "Iran-related designations: bounded announcement extraction succeeded",
+    "Federal Reserve": "Lending/lease thresholds: 6 paragraphs; linked 17-page and 27-page notices read"
+  }
 }
