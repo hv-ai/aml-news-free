@@ -1,0 +1,11 @@
+.runtime/
+__pycache__/
+.venv/
+.env
+.streamlit/secrets.toml
+
+node_modules/
+original-reference/
+legacy_streamlit_app.py
+
+.DS_Store
