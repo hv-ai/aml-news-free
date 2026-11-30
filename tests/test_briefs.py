@@ -58,4 +58,30 @@ class BriefTests(unittest.TestCase):
             value=raw();value['claims'][0]['evidence']=['FAKE']
             with self.assertRaises(SetupError):b.brief('abc','aml','key',root=Path(folder),generate=lambda *_:value)
             self.assertFalse((Path(folder)/'.runtime/briefs').exists())
+class ProviderTests(unittest.TestCase):
+    def test_key_in_header_not_url_or_payload(self):
+        captured=[]
+        class Response:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,*args):return json.dumps({'candidates':[{'finishReason':'STOP','content':{'parts':[{'text':json.dumps(raw())}]}}]}).encode()
+        def open_request(req,timeout):captured.append(req);return Response()
+        with patch.object(b.request,'urlopen',side_effect=open_request):
+            result=b.gemini_generate({'evidence':[]},'private-test-key',b.DEFAULT_MODEL)
+        self.assertEqual(result['status'],'supported')
+        self.assertNotIn('private-test-key',captured[0].full_url)
+        self.assertNotIn(b'private-test-key',captured[0].data)
+        self.assertEqual(captured[0].get_header('X-goog-api-key'),'private-test-key')
+    def test_quota_error_no_retry_no_key_leak(self):
+        from urllib.error import HTTPError
+        with patch.object(b.request,'urlopen',side_effect=HTTPError('hidden',429,'private-test-key',{},None)) as call:
+            with self.assertRaises(SetupError) as caught:b.gemini_generate({},'private-test-key',b.DEFAULT_MODEL)
+            self.assertNotIn('private-test-key',str(caught.exception));self.assertIn('quota',str(caught.exception));self.assertEqual(call.call_count,1)
+    def test_truncated_output_refused(self):
+        class Response:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,*args):return b'{"candidates":[{"finishReason":"MAX_TOKENS"}]}'
+        with patch.object(b.request,'urlopen',return_value=Response()):
+            with self.assertRaises(SetupError):b.gemini_generate({},'key',b.DEFAULT_MODEL)
 if __name__=='__main__':unittest.main()

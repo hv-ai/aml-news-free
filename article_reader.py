@@ -74,4 +74,3 @@ def article_text(html,publisher='FinCEN'):
     if len(text)<80:raise svc.SetupError('The announcement has too little readable text to prepare a brief.')
     if len(text)>40000:raise svc.SetupError('The announcement is too long for this prototype; open the original source.')
     return text
-

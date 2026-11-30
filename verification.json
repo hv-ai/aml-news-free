@@ -251,7 +251,7 @@
       "matches": 0
     }
   ],
-  "verification": "25 backend tests and frontend DOM checks passed after restoring executive brief generation. Provider output awaits a valid server-side Gemini key. Browser visual review unavailable.",
+  "verification": "28 backend tests and frontend DOM checks passed after restoring executive brief generation. Provider output awaits a valid server-side Gemini key. Browser visual review unavailable.",
   "ui": "Original briefing sections restored, with loading, evidence, PDF page links, document coverage, download and error states.",
   "live_reader_checks": {
     "NCUA": "Service disruption announcement: 5 substantive paragraphs",
