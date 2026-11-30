@@ -251,12 +251,17 @@
       "matches": 0
     }
   ],
-  "verification": "28 backend tests and frontend DOM checks passed after restoring executive brief generation. Provider output awaits a valid server-side Gemini key. Browser visual review unavailable.",
+  "verification": "50 Python tests passed; JavaScript DOM interface suite passed; Streamlit AppTest startup passed. Review fixes are local and not published. Live Gemini output and browser visual QA were not tested in this review.",
   "ui": "Original briefing sections restored, with loading, evidence, PDF page links, document coverage, download and error states.",
   "live_reader_checks": {
     "NCUA": "Service disruption announcement: 5 substantive paragraphs",
     "FinCEN": "Scam-centers Exchange announcement: 4 paragraphs; linked 16-page alert and 14-page analysis read",
     "OFAC": "Iran-related designations: bounded announcement extraction succeeded",
     "Federal Reserve": "Lending/lease thresholds: 6 paragraphs; linked 17-page and 27-page notices read"
+  },
+  "grouping_review": {
+    "archive_listings": 200,
+    "displayed_stories": 193,
+    "reason": "Exact normalized titles after known agency lead-ins; uncertain variants kept separate."
   }
 }

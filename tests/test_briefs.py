@@ -33,6 +33,40 @@ class BriefTests(unittest.TestCase):
     def test_invented_figure_refused(self):
         value=raw();value['claims'][0]['text']+=' It covers 999 institutions.'
         with self.assertRaises(ValueError):b.validate(value,EVIDENCE)
+    def test_invented_number_cannot_hide_inside_a_longer_number(self):
+        ev=[{**EVIDENCE[0],'text':'The threshold rises from $73,400 to $76,300 effective January 1, 2027.'}]
+        ok={'text':'The threshold rises to $76,300 effective in 2027. It was $73,400 before.','evidence':['NEWS:P1']}
+        self.assertEqual(b.numbers_in(ok['text'])-b.numbers_in(ev[0]['text']),set())
+        for fake in ('It affects 7 lenders.','It affects 76 lenders.','The change is 3 percent.'):
+            value=raw();value['claims'][0]={'text':ok['text']+' '+fake,'evidence':['NEWS:P1']}
+            with self.assertRaises(ValueError):b.validate(value,ev)
+    def test_invented_figure_in_implications_refused(self):
+        value=raw();value['implications'][0]['text']+=' Roughly 40 percent of firms may be affected.'
+        with self.assertRaises(ValueError):b.validate(value,EVIDENCE)
+    def test_sentence_end_number_still_matches(self):
+        ev=[{**EVIDENCE[0],'text':'Comments are due in December 2026, and the rule takes effect in 2027.'}]
+        value=raw();value['executive_summary']={'text':'Comments are due in December 2026 and the rule takes effect in 2027.','evidence':['NEWS:P1']}
+        value['claims'][0]['evidence']=value['implications'][0]['evidence']=['NEWS:P1']
+        value['claims'][0]['text']='Comments are due in December 2026. The proposal applies to covered credit unions only.'
+        value['implications'][0]['text']='If finalized in 2027, the rule could affect covered credit unions only.'
+        value['document_insights']=[]
+        self.assertEqual(b.validate(value,ev)['status'],'supported')
+    def test_new_brief_blocked_when_visit_limit_reached_but_cached_still_opens(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);item={'id':'abc','categories':['aml'],'title':'Proposed rule'}
+            with patch.object(b,'snapshot',return_value={'items':[item]}),patch.object(b,'prepare',return_value=(EVIDENCE,[],0)),patch.object(b,'CALL_TIMES',[]):
+                with self.assertRaises(SetupError):b.brief('abc','aml','k',root=root,generate=lambda *_:raw(),allow_new=False)
+                b.brief('abc','aml','k',root=root,generate=lambda *_:raw())
+                self.assertTrue(b.brief('abc','aml','k',root=root,generate=lambda *_:1/0,allow_new=False)['cached'])
+    def test_identical_requests_share_one_generation(self):
+        import threading,time
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);item={'id':'abc','categories':['aml'],'title':'Proposed rule'};calls=[];out=[]
+            def generate(*_):calls.append(1);time.sleep(0.3);return raw()
+            with patch.object(b,'snapshot',return_value={'items':[item]}),patch.object(b,'prepare',return_value=(EVIDENCE,[],0)),patch.object(b,'CALL_TIMES',[]):
+                ts=[threading.Thread(target=lambda:out.append(b.brief('abc','aml','k',root=root,generate=generate))) for _ in range(3)]
+                [t.start() for t in ts];[t.join() for t in ts]
+            self.assertEqual(len(calls),1);self.assertEqual(len(out),3)
     def test_missing_analysis_refused(self):
         value=raw();value['implications']=[]
         with self.assertRaises(ValueError):b.validate(value,EVIDENCE)

@@ -8,15 +8,37 @@ import re
 import threading
 import uuid
 import time
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from news_errors import SetupError
 from news_backend import ROOT, fetch_html, snapshot
 from article_reader import article_text
 import regulator_documents
 
 DEFAULT_MODEL = 'gemini-3.5-flash-lite'
-VERSION = 1
-LOCK = threading.Lock()
+VERSION = 2
 CALL_TIMES = []
+DAILY_CALLS, PER_MINUTE, MAX_PARALLEL = 50, 4, 2
+BUDGET = threading.Lock()                          # protects CALL_TIMES only
+GENERATING = threading.BoundedSemaphore(MAX_PARALLEL)
+_DIGEST_LOCKS, _DIGEST_GUARD = {}, threading.Lock()
+
+@contextmanager
+def _digest_lock(digest):
+    # Count waiters as well as holders so a lock cannot be replaced while in use.
+    with _DIGEST_GUARD:
+        entry=_DIGEST_LOCKS.setdefault(digest,{'lock':threading.Lock(),'users':0})
+        entry['users']+=1
+    acquired=False
+    try:
+        acquired=entry['lock'].acquire(timeout=110)
+        if not acquired:raise SetupError('This brief is still being prepared. Please try again shortly.')
+        yield
+    finally:
+        if acquired:entry['lock'].release()
+        with _DIGEST_GUARD:
+            entry['users']-=1
+            if not entry['users']:_DIGEST_LOCKS.pop(digest,None)
 CATEGORIES = {'aml':'AML', 'fraud':'Fraud', 'credit':'Credit'}
 
 SYSTEM = '''You write substantial executive risk briefings for financial-services leadership.
@@ -86,6 +108,19 @@ def gemini_generate(payload, api_key, model):
     except (error.URLError,TimeoutError):raise SetupError('The AI service could not be reached. Please try again later.') from None
     except (ValueError,KeyError,IndexError,TypeError):raise SetupError('The AI returned an unreadable brief. No unverified output was displayed.') from None
 
+_NUMBER=re.compile(r'(?<![\w.,])[-+−]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?![\w]|\.\d)')
+
+def numbers_in(text):
+    """Compare complete signed decimal values, including leading-dot and exponent forms.
+
+    This is a numeral check, not validation of units, dates, scale words or interpretation.
+    """
+    values=set()
+    for token in _NUMBER.findall(text or ''):
+        try:values.add(str(Decimal(token.replace(',','').replace('−','-')).normalize()))
+        except InvalidOperation:raise ValueError('Unsupported numeric value') from None
+    return values
+
 def validate(raw, evidence):
     if not isinstance(raw,dict) or raw.get('status') not in ('supported','insufficient'):raise ValueError('Invalid status')
     if raw['status']!='supported':raise SetupError('The source did not support a useful executive brief. Open the original announcement for details.')
@@ -96,11 +131,9 @@ def validate(raw, evidence):
         if not isinstance(refs,list) or not 1<=len(refs)<=8 or any(not isinstance(r,str) or r not in known for r in refs):raise ValueError('Unknown citation')
         if kind in ('executive_summary','claims') and not any(r.startswith('NEWS:P') for r in refs):raise ValueError('Facts require announcement evidence')
         if kind=='document_insights' and any(not r.startswith('NEWS:D') for r in refs):raise ValueError('PDF findings require PDF evidence')
-        # Reject introduced figures; citation presence alone is not factual verification.
-        if kind!='implications':
-            cited=' '.join(known[r]['text'] for r in refs)
-            for number in re.findall(r'\b\d[\d,.]*\b',value['text']):
-                if number.replace(',','') not in cited.replace(',',''):raise ValueError('Unsupported figure')
+        # Reject introduced figures in every section, including "Why it matters". Numbers are compared as
+        # whole values, so an invented "7" cannot hide inside a cited "73,400".
+        if not numbers_in(value['text'])<=numbers_in(' '.join(known[r]['text'] for r in refs)):raise ValueError('Unsupported figure')
         return {'text':value['text'].strip(),'evidence':[{'id':r,'quote':known[r]['text']} for r in dict.fromkeys(refs)]}
     checked={'status':'supported','executive_summary':row(raw.get('executive_summary'),'executive_summary')}
     for key in ('claims','implications','document_insights'):
@@ -128,33 +161,60 @@ def prepare(item,root=ROOT,fetch=fetch_html):
     pdf_evidence,documents=regulator_documents.collect(root,links,item)
     return evidence+pdf_evidence,documents,len(links)
 
-def brief(item_id,category,api_key,model=DEFAULT_MODEL,root=ROOT,fetch=fetch_html,generate=gemini_generate):
+CACHE_SECONDS=3600
+
+def brief(item_id,category,api_key,model=DEFAULT_MODEL,root=ROOT,fetch=fetch_html,generate=gemini_generate,allow_new=True,on_new_call=None):
     if category not in CATEGORIES:raise SetupError('Select a valid risk category.')
     item=next((i for i in snapshot(root)['items'] if i['id']==item_id),None)
     if item is None or category not in item.get('categories',[]):raise SetupError('Select a story in this risk category.')
     if not api_key:raise SetupError('AI briefing is not configured yet. The app owner needs to add the Gemini key in Streamlit Secrets.')
-    # One in-flight generation across sessions; cached briefs do not consume model calls.
-    with LOCK:
-        evidence,documents,link_count=prepare(item,root,fetch)
+    # Find a saved brief before any network request. Exhausted visits can still read it.
+    identity={'version':VERSION,'model':model,'system':SYSTEM,'item':item,'category':category}
+    key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
+    cache=root/'.runtime/briefs'/f'{key}.json'
+    def cached():
+        try:
+            saved=json.loads(cache.read_text())
+            checked=validate(saved['raw'],saved['result']['evidence'])
+            result={**saved['result'],**checked,'item':item,'cached':True}
+            age=time.time()-saved.get('checked_at',0)
+            return saved,result,age
+        except (OSError,ValueError,KeyError,TypeError,SetupError):return None
+    def reusable(hit):return hit and (hit[2]<CACHE_SECONDS or not allow_new)
+    hit=cached()
+    if reusable(hit):return hit[1]
+    if not allow_new:raise SetupError('You have reached the limit of new briefs for this visit. Previously prepared briefs remain available.')
+    # Only the same story/category/model waits here; unrelated page fetches run independently.
+    with _digest_lock((str(Path(root).resolve()),key)):
+        hit=cached()
+        if reusable(hit):return hit[1]
+        try:evidence,documents,link_count=prepare(item,root,fetch)
+        except SetupError:
+            if hit:return {**hit[1],'cache_notice':'The source is unavailable. Showing the previously generated brief with its original timestamp.'}
+            raise
         payload={'announcement':item,'selected_risk':CATEGORIES[category],'document_reading_status':documents,
                  'evidence':[{'id':e['chunk_id'],'text':e['text'],'source':e['title'],'locator':e['locator']} for e in evidence]}
-        digest=hashlib.sha256(json.dumps({'version':VERSION,'model':model,'system':SYSTEM,'payload':payload},sort_keys=True).encode()).hexdigest()
-        cache=root/'.runtime/briefs'/f'{digest}.json'
-        if cache.exists():
-            try:
-                saved=json.loads(cache.read_text());validate(saved['raw'],evidence)
-                return {**saved['result'],'cached':True}
-            except (ValueError,KeyError,TypeError,SetupError):pass
-        now=time.time();CALL_TIMES[:]=[t for t in CALL_TIMES if t>now-86400]
-        if len(CALL_TIMES)>=50 or sum(t>now-60 for t in CALL_TIMES)>=4:
-            raise SetupError('This demo has reached its briefing limit. Please try again later; no paid fallback is used.')
-        CALL_TIMES.append(now)
-        raw=generate(payload,api_key,model)
+        digest=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
+        if hit and hit[0].get('content_digest')==digest:
+            write_json(cache,{**hit[0],'checked_at':time.time()})
+            return hit[1]
+        # Queueing is not an API call and must not consume quota.
+        if not GENERATING.acquire(timeout=30):raise SetupError('Several briefs are being prepared right now. Please try again in a minute.')
+        try:
+            with BUDGET:
+                now=time.time();CALL_TIMES[:]=[t for t in CALL_TIMES if t>now-86400]
+                if len(CALL_TIMES)>=DAILY_CALLS or sum(t>now-60 for t in CALL_TIMES)>=PER_MINUTE:
+                    raise SetupError('This demo has reached its briefing limit. Please try again later; no paid fallback is used.')
+                CALL_TIMES.append(now)
+            # A failed model attempt still uses the visitor's allowance, as it can consume quota.
+            if on_new_call:on_new_call()
+            raw=generate(payload,api_key,model)
+        finally:GENERATING.release()
         try:checked=validate(raw,evidence)
         except (ValueError,TypeError,KeyError):raise SetupError('The generated brief failed its source checks. No unverified analysis was displayed. You can retry or read the original.') from None
         result={**checked,'item':item,'category':category,'model':model,'evidence':evidence,'documents':documents,
                 'document_links_found':link_count,'generated_at':datetime.now(timezone.utc).isoformat(),'cached':False,
                 'coverage':'Announcement: up to 30 substantive paragraphs. Linked official PDFs: at most two, 6 MB each, first 50 pages / 160,000 characters; up to six selected passages per PDF. Scanned pages need OCR. This is not a complete document review.',
-                'citation_check':'Citation IDs match text read from the source; displayed quotations are inserted from that text. Interpretation and completeness still require human review.'}
-        write_json(cache,{'raw':raw,'result':result})
+                'citation_check':'Citation IDs match source passages read by the app, and displayed quotations come from those passages. Numeral values are checked against the cited text; units, attribution, interpretation and completeness still require human review.'}
+        write_json(cache,{'raw':raw,'result':result,'content_digest':digest,'checked_at':time.time()})
         return result

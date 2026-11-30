@@ -5,3 +5,5 @@ html{scroll-behavior:smooth}body{font-size:16px}.topbar{height:88px}.topbar .bra
 @media(prefers-reduced-motion:reduce){.news-item:hover{transform:none}}
 
 .news-citation{font-size:14px;line-height:1.75;margin:12px 0 22px}.news-citation summary{cursor:pointer;color:#476843;font-weight:600}.news-citation blockquote{white-space:pre-wrap;margin:14px 0;padding:16px 20px;background:#f5f8f4;border-left:3px solid #90aa80;color:#3f574c;font-size:14px}.news-citation a{font-size:14px}.brief-preparing,.brief-failure{font-size:17px;line-height:1.8;padding:24px;background:#edf4e8;border-radius:12px}.brief-failure{background:#fff4e5;color:#6b451f}.brief-preparing+ a,.brief-failure~a{display:block;margin:20px 0}.executive-summary>p,.leadership-item>p{color:#3f6043}.document-reading{margin-top:25px}
+
+.ai-notice{margin:6px 0 10px;font-size:13px;color:#4a5a52}.news-also{display:block;font-size:12.5px;color:#4a5a52;margin-top:4px}

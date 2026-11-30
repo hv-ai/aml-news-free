@@ -132,7 +132,7 @@ for name,url in {
     entry['feeds']=[url,entry['url']];entry['kind']='auto'
 
 ADDITIONAL_SOURCES.extend([
- source('Fed Consumer Credit','https://www.federalreserve.gov/Releases/G19/releaseDates.json',[r'/[Rr]eleases/[Gg]19/\d{8}(?:/default\.htm|/)?'],'Consumer credit statistical releases',kind='release_dates'),
+ source('Fed Consumer Credit','https://www.federalreserve.gov/Releases/G19/releaseDates.json',[r'/[Rr]eleases/[Gg]19/\d{8}(?:/default\.htm|/)?'],'Consumer credit statistical releases',kind='release_dates',source_type='statistical_release'),
  source('Liberty Street Economics','https://libertystreeteconomics.newyorkfed.org/feed/',[r'/\d{4}/\d{2}/[A-Za-z0-9-]+/'],'New York Fed credit research',kind='rss',archives=['https://libertystreeteconomics.newyorkfed.org/household-finance/','https://libertystreeteconomics.newyorkfed.org/household-finance/page/2/']),
  source('MAS','https://www.mas.gov.sg/news',[r'/news/(?:media-releases|speeches|parliamentary-replies)/\d{4}/[A-Za-z0-9-]+'],'Singapore financial supervision'),
  source('Europol','https://www.europol.europa.eu/media-press/newsroom',[r'/media-press/newsroom/news/[A-Za-z0-9-]+'],'International financial crime operations'),

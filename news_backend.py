@@ -7,6 +7,8 @@ import hashlib
 import json
 import re
 import threading
+import time
+import math
 import uuid
 import risk_news
 import news_sources
@@ -77,8 +79,50 @@ def parse_listing(html):
     if not items: raise svc.SetupError('No dated FinCEN entries could be parsed.')
     return items
 
-def snapshot(root=ROOT):
-    """Prefer the most recent saved snapshot; never label an old archive live."""
+PUBLISHER_ORDER = ['FinCEN','OFAC','OCC','Federal Reserve','FDIC','NCUA','SEC','CFTC']
+
+def _title_key(item):
+    # Strip only known issuer lead-ins; preserve names, numbers and substantive wording.
+    text=' '.join(re.findall(r'[a-z0-9]+',item.get('title','').casefold()))
+    prefixes=('notification ', 'bank secrecy act anti money laundering ',
+              'suspicious activity reporting ', 'fincen agencies issue ', 'fincen issues ')
+    changed=True
+    while changed:
+        changed=False
+        for prefix in prefixes:
+            if text.startswith(prefix):text=text[len(prefix):];changed=True;break
+    return text
+
+def _similar(a,b):
+    # Title overlap alone can collapse different enforcement cases. Use exact normalized
+    # titles, nearby dates and official issuers; uncertain near-matches stay separate.
+    if a['publisher']==b['publisher']:return False
+    if any(i.get('source_type','official')!='official' for i in (a,b)):return False
+    days=abs((datetime.strptime(a['published_date'],'%Y-%m-%d')-datetime.strptime(b['published_date'],'%Y-%m-%d')).days)
+    key=_title_key(a)
+    return days<=3 and len(key.split())>=4 and key==_title_key(b)
+
+def publishers_for(item):
+    return {item['publisher'],*(row['publisher'] for row in item.get('also_published_by',[]))}
+
+def group_related(items):
+    """Group confidently matching cross-agency releases, retaining every original link.
+
+    Primary publisher order is a display preference, not a judgment of legal authority.
+    Uncertain title variants and repeated releases from the same publisher remain separate.
+    """
+    def rank(i):return PUBLISHER_ORDER.index(i['publisher']) if i['publisher'] in PUBLISHER_ORDER else len(PUBLISHER_ORDER)
+    groups=[]
+    for item in sorted(items,key=lambda i:(rank(i),i['published_date'],i['id'])):
+        home=next((g for g in groups if item['publisher'] not in publishers_for(g) and _similar(g,item)),None)
+        if home is None:groups.append({**item,'also_published_by':[],'categories':list(item.get('categories',[]))})
+        else:
+            home['also_published_by'].append({k:item[k] for k in ('id','publisher','url','title','published_date')})
+            home['categories']=sorted(set(home['categories'])|set(item.get('categories',[])))
+    return sorted(groups,key=lambda x:(x['published_date'],x['id']),reverse=True)
+
+def _load(root=ROOT):
+    """Saved stories, validated, one per publisher listing (no grouping)."""
     candidates = []
     for path in (root/'data/news_archive.json', root/'.runtime/snapshot.json'):
         try:
@@ -95,30 +139,52 @@ def snapshot(root=ROOT):
             stamp = datetime.strptime(item['published_date'], '%Y-%m-%d').date()
             if not datetime.now(timezone.utc).date()-timedelta(days=730) <= stamp <= datetime.now(timezone.utc).date(): continue
             if not item.get('title'): continue
-            items.append(item)
+            items.append({**item, 'source_type': owner.get('source_type', item.get('source_type', 'official'))})
         except (KeyError, ValueError, svc.SetupError): continue
     return {**value, 'items': sorted(items, key=lambda x: (x['published_date'], x['id']), reverse=True)}
 
-def refresh(root=ROOT, fetch=fetch_html):
-    """Merge newly captured metadata; failures remain visible per publisher."""
-    with LOCK:
+def snapshot(root=ROOT):
+    """Prefer the most recent saved snapshot; never label an old archive live. Duplicate cross-agency stories are grouped."""
+    value = _load(root)
+    return {**value, 'items': group_related(value['items'])}
+
+REFRESH_COOLDOWN = 300  # seconds between real source checks, shared by all visitors
+_LAST_REFRESH = {}
+
+def refresh(root=ROOT, fetch=fetch_html, cooldown=None, clock=time.monotonic):
+    """Merge newly captured metadata; failures remain visible per publisher.
+
+    Real source checks are limited to one per cooldown period for the whole app, so repeated clicks
+    cannot hammer the agencies' sites. Within the period, visitors see the latest saved listings."""
+    cooldown = REFRESH_COOLDOWN if cooldown is None else cooldown
+    if not LOCK.acquire(blocking=False):
+        return {**snapshot(root), 'refresh_error':'A source check is already running. Showing saved listings; try again shortly.'}
+    try:
+        last = _LAST_REFRESH.get(str(Path(root).resolve()))
+        if last is not None and clock() - last < cooldown:
+            wait = max(1, math.ceil((cooldown - (clock() - last)) / 60))
+            return {**snapshot(root), 'refresh_error': f'A source check was requested recently. Showing the latest saved listings; try again in about {wait} minute(s).'}
+        _LAST_REFRESH[str(Path(root).resolve())] = clock()
         try:
             fresh = news_sources.collect_news(root, fetch, parse_listing, force=True)
         except svc.SetupError as exc:
             return {**snapshot(root), 'refresh_error': str(exc)}
-        by_id = {item['id']: item for item in snapshot(root)['items']}
+        by_id = {item['id']: item for item in _load(root)['items']}
         by_id.update({item['id']: item for item in fresh['items']})
-        result = {**fresh, 'items': sorted(by_id.values(), key=lambda x: (x['published_date'], x['id']), reverse=True)[:2000]}
+        raw = sorted(by_id.values(), key=lambda x: (x['published_date'], x['id']), reverse=True)[:2000]
+        result = {**fresh, 'items': raw}
         path = root/'.runtime/snapshot.json'; path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_name(uuid.uuid4().hex+'.tmp')
         temp.write_text(json.dumps(result, ensure_ascii=False)); temp.replace(path)
-        return result
+        return {**result, 'items': group_related(raw)}
+    finally:
+        LOCK.release()
 
 def filtered(items, category='All', publisher='All', query='', start=None, end=None):
     words = query.casefold().split()
     return [i for i in items
         if (category == 'All' or category in i.get('categories', []))
-        and (publisher == 'All' or publisher == i.get('publisher'))
+        and (publisher == 'All' or publisher in publishers_for(i))
         and (start is None or i['published_date'] >= str(start))
         and (end is None or i['published_date'] <= str(end))
         and all(w in (i.get('title', '')+' '+i.get('description', '')).casefold() for w in words)]

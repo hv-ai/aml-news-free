@@ -39,6 +39,29 @@ class NewsTests(unittest.TestCase):
                 return XML
             result=backend.refresh(Path(d),fetch)
             self.assertEqual([x['state'] for x in result['sources']],['unavailable','fresh']);self.assertEqual(len(result['items']),1)
+    def test_refresh_is_throttled_for_everyone(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(sources,'SOURCES',[self.source('CFTC')]):
+            calls=[];now=[1000.0]
+            def fetch(url):calls.append(url);return XML
+            first=backend.refresh(Path(d),fetch,cooldown=300,clock=lambda:now[0]);n=len(calls)
+            self.assertGreater(n,0);self.assertNotIn('refresh_error',first)
+            now[0]+=60;again=backend.refresh(Path(d),fetch,cooldown=300,clock=lambda:now[0])
+            self.assertEqual(len(calls),n);self.assertIn('refresh_error',again);self.assertIn('minute',again['refresh_error'])
+            now[0]+=300;backend.refresh(Path(d),fetch,cooldown=300,clock=lambda:now[0]);self.assertGreater(len(calls),n)
+    def test_same_story_from_several_agencies_is_grouped_once(self):
+        def item(pub,title,date,i):return {'id':i,'publisher':pub,'title':title,'published_date':date,'url':'https://x/'+i}
+        items=[item('NCUA','Joint Statement of Supervisory Policy for Bank Secrecy Act Reporting in Response to a Service Disruption','2026-11-25','n'),
+               item('OCC','Notification: Joint Statement of Supervisory Policy for Bank Secrecy Act Reporting in Response to a Service Disruption','2026-11-25','o'),
+               item('FDIC','Joint Statement of Supervisory Policy for Bank Secrecy Act Reporting in Response to a Service Disruption','2026-11-25','f')]
+        grouped=backend.group_related(items)
+        self.assertEqual(len(grouped),1);self.assertEqual(grouped[0]['publisher'],'OCC')
+        self.assertEqual(sorted(o['publisher'] for o in grouped[0]['also_published_by']),['FDIC','NCUA'])
+    def test_repeat_releases_from_one_publisher_or_different_weeks_stay_separate(self):
+        def item(pub,title,date,i):return {'id':i,'publisher':pub,'title':title,'published_date':date,'url':'https://x/'+i}
+        same=[item('OFAC','Iran-related Designations','2026-11-23','a'),item('OFAC','Iran-related Designations','2026-11-20','b')]
+        self.assertEqual(len(backend.group_related(same)),2)
+        later=[item('FDIC','Joint Statement on Suspicious Activity Report Confidentiality Considerations','2026-09-02','a'),item('OCC','Joint Statement on Suspicious Activity Report Confidentiality Considerations','2026-10-20','b')]
+        self.assertEqual(len(backend.group_related(later)),2)
     def test_filters(self):
         item=sources.parse_rss(XML,self.source('CFTC'))[0]
         self.assertEqual(len(backend.filtered([item],category='aml',query='monitoring',start='2026-10-01',end='2026-10-02')),1)
